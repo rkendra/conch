@@ -8,7 +8,7 @@ use ciborium::{from_reader, into_writer};
 use std::io::Read;
 use time::OffsetDateTime;
 
-pub(crate) mod auth;
+pub mod auth;
 mod encrypt;
 mod msg;
 

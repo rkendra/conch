@@ -11,7 +11,7 @@ use aws_lc_rs::{
 
 use std::io::copy;
 use std::io::prelude::*;
-use std::net::{TcpListener, TcpStream, ToSocketAddrs};
+use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 
 pub struct EncryptStream {
     inner: TcpStream,
@@ -24,6 +24,10 @@ pub struct EncryptStream {
 }
 
 pub struct EncryptListener(TcpListener);
+
+pub struct Incoming<'a> {
+    listener: &'a EncryptListener,
+}
 
 pub trait KeyValidate {
     type Error;
@@ -270,5 +274,110 @@ impl EncryptListener {
 
     pub fn as_inner_mut(&mut self) -> &mut TcpListener {
         &mut self.0
+    }
+
+    pub fn bind<A: ToSocketAddrs>(addr: A) -> std::io::Result<Self> {
+        Ok(EncryptListener(TcpListener::bind(addr)?))
+    }
+
+    pub fn accept(&self) -> Result<(EncryptStream, SocketAddr), Box<dyn std::error::Error>> {
+        let decap = DecapsulationKey::generate(&ML_KEM_1024)?;
+        let encap = decap.encapsulation_key()?;
+        let encap_bytes = encap.key_bytes()?;
+        let encap_bytes = encap_bytes.as_ref();
+        let (mut sock, addr) = self.0.accept()?;
+
+        // Perform exchange for serverbound key
+        let mut len_bytes = [0u8; std::mem::size_of::<usize>()];
+        sock.read_exact(&mut len_bytes)?;
+        let mut msg = vec![0u8; usize::from_be_bytes(len_bytes)];
+
+        sock.read_exact(&mut msg)?;
+        let client_encap = match ConMsg::try_from(&msg)? {
+            ConMsg::Hello(key) => key,
+            _ => {
+                return Err(Box::new(std::io::Error::other(
+                    "Client sent invalid greeting",
+                )));
+            }
+        };
+
+        let client_encap = EncapsulationKey::new(&ML_KEM_1024, &client_encap)?;
+        let (cipher, client_secret) = client_encap.encapsulate()?;
+
+        let mut cipher_msg: Vec<u8> = ConMsg::Encapsulation(cipher.as_ref().to_vec()).into();
+        sock.write_all(&cipher_msg)?;
+        cipher_msg.clear();
+        let cipher = client_secret.as_ref();
+
+        let info = b"consh-client";
+        let mut recv_key = vec![0u8; AES_256_GCM.key_len()];
+        let kdf_digest = match get_sskdf_digest_algorithm(SskdfDigestAlgorithmId::Sha256) {
+            Some(digest) => digest,
+            None => {
+                return Err(Box::new(aws_lc_rs::error::Unspecified {}));
+            }
+        };
+        sskdf_digest(kdf_digest, cipher, info, &mut recv_key)?;
+        let recv_key = RandomizedNonceKey::new(&AES_256_GCM, &recv_key)?;
+
+        let init_msg = ConMsg::Hello(Vec::from(encap_bytes));
+
+        sock.write_all(&Vec::from(init_msg))?;
+
+        // Perform key exchange for client_key
+        let mut len_bytes = [0u8; ConMsg::LEN_WIDTH];
+        sock.read_exact(&mut len_bytes)?;
+        let msg_len = usize::from_be_bytes(len_bytes);
+        let mut msg = vec![0u8; msg_len];
+        sock.read_exact(&mut msg)?;
+
+        let cipher = match ConMsg::try_from(&msg)? {
+            ConMsg::Encapsulation(bytes) => bytes,
+            _ => {
+                return Err(Box::new(std::io::Error::other(
+                    "Server did not follow protocol",
+                )));
+            }
+        };
+
+        let cipher = decap.decapsulate(Ciphertext::from(cipher.as_ref()))?;
+        let cipher = cipher.as_ref();
+
+        let info = b"consh-client";
+        let mut send_key = vec![0u8; AES_256_GCM.key_len()];
+        let kdf_digest = match get_sskdf_digest_algorithm(SskdfDigestAlgorithmId::Sha256) {
+            Some(digest) => digest,
+            None => {
+                return Err(Box::new(aws_lc_rs::error::Unspecified {}));
+            }
+        };
+        sskdf_digest(kdf_digest, cipher, info, &mut send_key)?;
+        let send_key = RandomizedNonceKey::new(&AES_256_GCM, &send_key)?;
+
+        Ok((
+            EncryptStream {
+                inner: sock,
+                send_key,
+                recv_key,
+                algo: AES_256_GCM,
+                cipher_buf: Vec::new(),
+                recv_buf: Vec::new(),
+                decrypt_buf: Vec::new(),
+            },
+            addr,
+        ))
+    }
+
+    pub fn incoming(&self) -> Incoming<'_> {
+        Incoming { listener: self }
+    }
+}
+
+impl<'a> Iterator for Incoming<'a> {
+    type Item = Result<EncryptStream, Box<dyn std::error::Error>>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        Some(self.listener.accept().map(|s| s.0))
     }
 }

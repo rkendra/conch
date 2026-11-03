@@ -1,8 +1,9 @@
 use aws_lc_rs::signature::{ML_DSA_44, UnparsedPublicKey};
 use base64::{prelude::BASE64_STANDARD, read::DecoderReader, write::EncoderWriter};
 use clap::{Parser, Subcommand};
-use consh::ConMsg;
 use consh::auth;
+use consh::{ConMsg, EncryptListener, EncryptStream};
+use libc::{nfds_t, poll, pollfd as Pollfd};
 use log::{debug, error, info, warn};
 use std::fs::File;
 use std::io::prelude::*;
@@ -57,6 +58,9 @@ fn handle_message(msg: &[u8], pipe: &mut PtyIn, shutdown: &mut bool) -> std::io:
         ConMsg::End(_) => *shutdown = true,
         ConMsg::Error(_) => warn!("Operation not implemented yet"),
         ConMsg::Challenge { .. } => warn!("Operation not implemented yet"),
+        ConMsg::Encapsulation(_) => {
+            error!("This message type should not be received at this point!")
+        }
     }
     Ok(())
 }
@@ -172,11 +176,7 @@ fn user_exists(uname: &str) -> bool {
     }
 }
 
-fn client_handler(mut sock: TcpStream) -> std::io::Result<()> {
-    info!(
-        "Performing handshake from user at address {}",
-        sock.peer_addr()?
-    );
+fn client_handler(mut sock: EncryptStream) -> std::io::Result<()> {
     let client_key = auth::receive_key(&mut sock)?;
     // Check that given key is authorized
     let allowlist = File::open(String::from(GLOBAL_CONFIG_DIR) + "/allowed_keys")?;
@@ -255,9 +255,9 @@ fn client_handler(mut sock: TcpStream) -> std::io::Result<()> {
 
 // Listen for new clients on the connection, creating
 // a new client thread for each one
-fn server_loop(port: u16) -> std::io::Result<()> {
+fn server_loop(port: u16) -> Result<(), Box<dyn std::error::Error>> {
     let addr = format!("0.0.0.0:{}", port);
-    let server = TcpListener::bind(addr)?;
+    let server = EncryptListener::bind(addr)?;
     let num_cons = Arc::new(atomic::AtomicU8::new(0));
     info!("Server listening on port {}", port);
     for stream in server.incoming() {
@@ -293,7 +293,7 @@ fn server_loop(port: u16) -> std::io::Result<()> {
     Ok(())
 }
 
-fn main() -> Result<(), std::io::Error> {
+fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Create root config directory if one doesn't exist
     if !Path::new(GLOBAL_CONFIG_DIR).exists() {
         std::fs::create_dir(GLOBAL_CONFIG_DIR)?;
@@ -314,10 +314,10 @@ fn main() -> Result<(), std::io::Error> {
         Commands::AddUser { uname, keyfile } => {
             if !std::fs::exists(keyfile)? {
                 println!("Could not open {keyfile}: No such file or directory");
-                return Err(std::io::Error::new(
+                return Err(Box::new(std::io::Error::new(
                     ErrorKind::NotFound,
                     "No such file or directory",
-                ));
+                )));
             }
             let mut allowlist = File::options()
                 .create(true)

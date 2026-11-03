@@ -1,4 +1,4 @@
-use super::ConMsg;
+use super::{ConMsg, EncryptStream};
 use aws_lc_rs::{
     error::Unspecified,
     rand,
@@ -9,7 +9,7 @@ use aws_lc_rs::{
 use std::io::prelude::*;
 use std::net::TcpStream;
 
-pub fn receive_key(sock: &mut TcpStream) -> std::io::Result<Vec<u8>> {
+pub fn receive_key(sock: &mut EncryptStream) -> std::io::Result<Vec<u8>> {
     let mut len_bytes = [0u8; ConMsg::LEN_WIDTH];
     sock.read_exact(&mut len_bytes)?;
     let msg_len = usize::from_be_bytes(len_bytes);
@@ -38,7 +38,7 @@ pub fn receive_key(sock: &mut TcpStream) -> std::io::Result<Vec<u8>> {
 ///
 /// Peers being challenged by this function should call verify() to properly respond
 pub fn challenge(
-    sock: &mut TcpStream,
+    sock: &mut EncryptStream,
     pub_key: &Vec<u8>,
     algorithm: &'static PqdsaVerificationAlgorithm,
 ) -> Result<(), Box<dyn std::error::Error>> {
@@ -88,7 +88,7 @@ pub fn challenge(
 }
 
 pub fn prove(
-    sock: &mut TcpStream,
+    sock: &mut EncryptStream,
     key: PqdsaKeyPair,
     algorithm: &'static PqdsaSigningAlgorithm,
 ) -> Result<(), Box<dyn std::error::Error>> {

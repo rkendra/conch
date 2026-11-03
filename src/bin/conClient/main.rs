@@ -1,15 +1,11 @@
 use aws_lc_rs::error::{KeyRejected, Unspecified};
 use aws_lc_rs::signature::KeyPair;
 use aws_lc_rs::signature::{
-    ML_DSA_44_SIGNING, ML_DSA_65_SIGNING, ML_DSA_87_SIGNING, PqdsaKeyPair, PqdsaSigningAlgorithm,
-};
-use aws_lc_rs::{
-    aead::{AES_256_GCM, RandomizedNonceKey},
-    kdf::{SskdfDigestAlgorithm, SskdfDigestAlgorithmId, get_sskdf_digest_algorithm, sskdf_digest},
-    kem::{Ciphertext, DecapsulationKey, ML_KEM_1024},
+    ML_DSA_44, ML_DSA_44_SIGNING, ML_DSA_65_SIGNING, ML_DSA_87_SIGNING, PqdsaKeyPair,
+    PqdsaSigningAlgorithm,
 };
 use clap::{Parser, Subcommand, ValueEnum};
-use consh::ConMsg;
+use consh::{ConMsg, EncryptStream, auth};
 use log::{debug, error, warn};
 use std::io::{Error, Read, Write};
 use std::mem::MaybeUninit;
@@ -126,6 +122,9 @@ fn handle_message(msg: &[u8], shutdown: &atomic::AtomicBool) -> std::io::Result<
         }
         ConMsg::Error(_) => println!("Operation currently unsupported"),
         ConMsg::Challenge { .. } => println!("Operation currently unsupported"),
+        ConMsg::Encapsulation(_) => {
+            panic!("Initialization messages should not be sent in userspace")
+        }
     }
     Ok(())
 }
@@ -148,49 +147,16 @@ fn read_loop(mut sock: TcpStream, shutdown: &atomic::AtomicBool) -> std::io::Res
     Ok(())
 }
 
-fn encrypt_connection(sock: &mut TcpStream) -> Result<RandomizedNonceKey, Box<dyn std::error::Error>> {
-    let decap = DecapsulationKey::generate(&ML_KEM_1024)?;
-    let encap = decap.encapsulation_key()?;
-    let encap_bytes = encap.key_bytes()?;
-    let encap_bytes = encap_bytes.as_ref();
-    let init_msg = ConMsg::Hello(Vec::from(encap_bytes));
-
-    sock.write_all(&Vec::from(init_msg))?;
-
-    // Derive shared secret from server
-    let mut len_bytes = [0u8; ConMsg::LEN_WIDTH];
-    sock.read_exact(&mut len_bytes)?;
-    let msg_len = usize::from_be_bytes(len_bytes);
-    let mut msg = vec![0u8; msg_len];
-    sock.read_exact(&mut msg)?;
-
-    let cipher = match ConMsg::try_from(&msg)? {
-        ConMsg::Hello(bytes) => bytes,
-        _ => {
-            return Err(Box::new(std::io::Error::other(
-                "Server did not follow protocol",
-            )));
-        }
-    };
-
-    let cipher = decap.decapsulate(Ciphertext::from(cipher))?;
-    let cipher = cipher.as_ref();
-
-    let 
-
-    Ok(())
-}
-
 fn client(
     hostname: &str,
     port: u16,
     key_path: Option<&Path>,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let mut sock = match TcpStream::connect((hostname, port)) {
+    let mut sock = match EncryptStream::connect((hostname, port)) {
         Ok(s) => s,
         Err(e) => {
             warn!("Connection to server failed! Is the server online?");
-            return Err(Box::new(e));
+            return Err(e);
         }
     };
 
@@ -221,42 +187,21 @@ fn client(
     sock.write_all(&Vec::from(hello_msg))?;
     debug!("Hello message sent to server");
 
-    // Receive and respond to server Challenge
-    let mut len_bytes = [0u8; ConMsg::LEN_WIDTH];
-    sock.read_exact(&mut len_bytes)?;
-    let msg_len = usize::from_be_bytes(len_bytes);
-    let mut challenge = vec![0u8; msg_len];
-    sock.read_exact(&mut challenge)?;
-    let challenge = match ConMsg::try_from(&challenge)? {
-        ConMsg::Challenge {
-            nonce,
-            timestamp,
-            signature,
-        } => (nonce, timestamp, signature),
-        _ => {
-            return Err(Box::new(Error::other(
-                "Malformed challenge response from server",
-            )));
-        }
-    };
-
-    let mut signature = vec![0u8; ML_DSA_44_SIGNING.signature_len()];
-    match key.sign(&challenge.0, &mut signature) {
+    match auth::prove(&mut sock, key, &ML_DSA_44_SIGNING) {
         Ok(_) => {}
-        Err(_) => {
-            return Err(Box::new(Error::other(
-                "Failed to generate signature for challenge",
-            )));
+        Err(e) => {
+            eprintln!("Failed to validate ownership of key to server: {}", e);
+            return Err(e);
         }
     }
 
-    let response = ConMsg::Challenge {
-        nonce: challenge.0,
-        timestamp: challenge.1,
-        signature,
+    let server_key = match auth::receive_key(&mut sock) {
+        Ok(key) => key,
+        Err(e) => {
+            eprintln!("Failed to receive server's public key: {e}");
+            return Err(Box::new(e));
+        }
     };
-
-    sock.write_all(&Vec::from(response))?;
 
     let shutdown = atomic::AtomicBool::new(false);
     let mut stdin = std::io::stdin();
